@@ -50,7 +50,7 @@ def cli_argument_parser() -> argparse.ArgumentParser:
         "--extractor",
         type=str,
         default="sift",
-        choices=["sift", "orb", "akaze", "resnet18", "mobilenet_v2"],
+        choices=["sift", "orb", "resnet18", "mobilenet_v2"],
         help="Метод извлечения признаков",
     )
     parser.add_argument("--n_clusters", type=int, default=100, help="Размер словаря визуальных слов (K)")

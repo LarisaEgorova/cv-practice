@@ -1,5 +1,6 @@
 import os
 import logging
+import hashlib
 from abc import ABC, abstractmethod
 from typing import Optional
 
@@ -7,20 +8,15 @@ import cv2
 import numpy as np
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 from torchvision import models, transforms
 
 logger = logging.getLogger(__name__)
 
 
 class FeatureExtractor(ABC):
-    """Абстрактный класс для извлечения локальных дескрипторов из изображения."""
-
     @abstractmethod
     def detect_and_compute(self, image: np.ndarray) -> np.ndarray:
-        """
-        Принимает BGR-изображение (np.ndarray).
-        Возвращает матрицу дескрипторов формы (N, D) типа float32.
-        """
         pass
 
     @property
@@ -30,28 +26,21 @@ class FeatureExtractor(ABC):
 
     @staticmethod
     def create(method: str, **kwargs) -> "FeatureExtractor":
-        """Фабричный метод создания экстрактора по имени."""
         name = method.lower()
+
         if name == "sift":
             return SIFTExtractor(**kwargs)
         elif name == "orb":
             return ORBExtractor(**kwargs)
-        elif name == "akaze":
-            return AKAZEExtractor(**kwargs)
         elif name == "resnet18":
             return ResNet18Extractor(**kwargs)
         elif name == "mobilenet_v2":
             return MobileNetV2Extractor(**kwargs)
-        else:
-            raise ValueError(
-                f"Неизвестный метод извлечения признаков: '{method}'. "
-                f"Доступны: sift, orb, akaze, resnet18, mobilenet_v2"
-            )
+
+        raise ValueError(f"Неизвестный метод: {method}")
 
 
 class ClassicalExtractor(FeatureExtractor):
-    """Базовый класс для классических дескрипторов OpenCV."""
-
     def __init__(self, detector, dim: int):
         self._detector = detector
         self._dim = dim
@@ -63,8 +52,10 @@ class ClassicalExtractor(FeatureExtractor):
     def detect_and_compute(self, image: np.ndarray) -> np.ndarray:
         gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
         _, descriptors = self._detector.detectAndCompute(gray, None)
+
         if descriptors is None or len(descriptors) == 0:
-            return np.zeros((1, self._dim), dtype=np.float32)
+            return np.empty((0, self._dim), dtype=np.float32)
+
         return descriptors.astype(np.float32)
 
 
@@ -77,28 +68,35 @@ class ORBExtractor(ClassicalExtractor):
     def __init__(self, nfeatures: int = 500, **_):
         super().__init__(cv2.ORB_create(nfeatures=nfeatures), dim=32)
 
-
-class AKAZEExtractor(ClassicalExtractor):
-    def __init__(self, **_):
-        super().__init__(cv2.AKAZE_create(), dim=61)
-
-
 class CnnExtractorBase(FeatureExtractor):
-    """Базовый класс для извлечения локальных признаков с заданного слоя CNN (PyTorch)."""
-
     def __init__(
         self,
         model: nn.Module,
-        feature_layer: nn.Module,
-        dim: int,
         device: Optional[str] = None,
     ):
-        self.device = device or ("cuda" if torch.cuda.is_available() else "cpu")
-        self._dim = dim
+        self.device = device or (
+            "cuda" if torch.cuda.is_available() else "cpu"
+        )
         self.model = model.to(self.device).eval()
-        self._features: Optional[torch.Tensor] = None
+        self.grid_size = (7, 7)
 
-        feature_layer.register_forward_hook(self._hook_fn)
+        self._features = {}
+        self._hooks = []
+        self._layer_names = []
+        self._dim = 0
+
+        for name, layer in self.model.named_modules():
+            if isinstance(layer, nn.Conv2d):
+                self._layer_names.append(name)
+                self._dim += layer.out_channels
+
+                handle = layer.register_forward_hook(
+                    self._make_hook(name)
+                )
+                self._hooks.append(handle)
+
+        if not self._layer_names:
+            raise RuntimeError("В модели нет свёрточных слоёв.")
 
         self.transform = transforms.Compose([
             transforms.ToPILImage(),
@@ -110,57 +108,141 @@ class CnnExtractorBase(FeatureExtractor):
             ),
         ])
 
-    def _hook_fn(self, _module, _inputs, output):
-        self._features = output.detach()
+        # Контроль совпадения весов при train, test и predict.
+        weights_hash = hashlib.sha256()
+        for name, tensor in self.model.state_dict().items():
+            weights_hash.update(name.encode("utf-8"))
+            weights_hash.update(tensor.cpu().numpy().tobytes())
+
+        self.feature_signature = {
+            "version": "all_conv_pool_l2_v1",
+            "layers": self._layer_names.copy(),
+            "grid_size": self.grid_size,
+            "descriptor_dim": self._dim,
+            "weights_hash": weights_hash.hexdigest(),
+        }
+
+        logger.info(
+            "CNN: %d свёрточных слоёв, размерность %d",
+            len(self._layer_names),
+            self._dim,
+        )
+
+    def _make_hook(self, name):
+        def hook(_module, _inputs, output):
+            fmap = output.detach()
+            fmap = F.adaptive_avg_pool2d(fmap, self.grid_size)
+            fmap = F.normalize(fmap, p=2, dim=1)
+            self._features[name] = fmap
+
+        return hook
 
     @property
     def descriptor_dim(self) -> int:
         return self._dim
 
     def detect_and_compute(self, image: np.ndarray) -> np.ndarray:
+        self._features.clear()
+
         rgb = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
         tensor = self.transform(rgb).unsqueeze(0).to(self.device)
 
-        with torch.no_grad():
-            _ = self.model(tensor)
+        try:
+            with torch.no_grad():
+                self.model(tensor)
 
-        # Карта признаков (1, C, H, W) -> локальные дескрипторы (H*W, C)
-        fmap = self._features.squeeze(0)  # (C, H, W)
-        c, h, w = fmap.shape
-        descriptors = fmap.permute(1, 2, 0).reshape(h * w, c).cpu().numpy()
-        return descriptors.astype(np.float32)
+            for name in self._layer_names:
+                if name not in self._features:
+                    raise RuntimeError(f"Хук не сработал: {name}")
+
+            feature_maps = [
+                self._features[name]
+                for name in self._layer_names
+            ]
+
+            combined = torch.cat(feature_maps, dim=1)
+            fmap = combined.squeeze(0)
+            c, h, w = fmap.shape
+
+            descriptors = fmap.permute(1, 2, 0).reshape(h * w, c)
+            return descriptors.cpu().numpy().astype(np.float32)
+
+        finally:
+            self._features.clear()
+
+    def close(self):
+        for handle in self._hooks:
+            handle.remove()
+
+        self._hooks.clear()
+        self._features.clear()
 
 
 def _load_weights(model: nn.Module, weights_path: str) -> None:
-    if os.path.exists(weights_path):
-        state_dict = torch.load(weights_path, map_location="cpu", weights_only=True)
-        if isinstance(state_dict, dict) and "model_state_dict" in state_dict:
-            state_dict = state_dict["model_state_dict"]
-        model.load_state_dict(state_dict, strict=True)
-        logger.info("Загружены локальные веса: %s", weights_path)
-    else:
-        logger.warning("Локальный файл весов %s не найден.", weights_path)
+    state_dict = torch.load(
+        weights_path,
+        map_location="cpu",
+        weights_only=True,
+    )
+
+    if isinstance(state_dict, dict) and "model_state_dict" in state_dict:
+        state_dict = state_dict["model_state_dict"]
+
+    model.load_state_dict(state_dict, strict=True)
+    logger.info("Загружены локальные веса: %s", weights_path)
+
+
+def _find_weights(weights_path, default_path):
+    if weights_path is not None:
+        if not os.path.isfile(weights_path):
+            raise FileNotFoundError(f"Файл весов не найден: {weights_path}")
+        return os.path.abspath(weights_path)
+
+    if os.path.isfile(default_path):
+        return os.path.abspath(default_path)
+
+    return None
 
 
 class ResNet18Extractor(CnnExtractorBase):
-    """Извлечение признаков с последнего свёрточного блока layer4 ResNet-18 (512 каналов, 7x7 = 49 дескрипторов)."""
+    def __init__(
+        self,
+        weights_path: Optional[str] = None,
+        device: Optional[str] = None,
+        **_,
+    ):
+        self.weights_path = _find_weights(
+            weights_path, "models/resnet18.pth"
+        )
 
-    def __init__(self, weights_path: str = "models/resnet18.pth", device: Optional[str] = None, **_):
-        if os.path.exists(weights_path):
+        if self.weights_path is not None:
             model = models.resnet18(weights=None)
-            _load_weights(model, weights_path)
+            _load_weights(model, self.weights_path)
         else:
-            model = models.resnet18(weights=models.ResNet18_Weights.DEFAULT)
-        super().__init__(model=model, feature_layer=model.layer4, dim=512, device=device)
+            model = models.resnet18(
+                weights=models.ResNet18_Weights.DEFAULT
+            )
+
+        super().__init__(model=model, device=device)
 
 
 class MobileNetV2Extractor(CnnExtractorBase):
-    """Извлечение признаков с последнего блока features MobileNetV2 (1280 каналов, 7x7 = 49 дескрипторов)."""
+    def __init__(
+        self,
+        weights_path: Optional[str] = None,
+        device: Optional[str] = None,
+        **_,
+    ):
+        self.weights_path = _find_weights(
+            weights_path, "models/mobilenet_v2.pth"
+        )
 
-    def __init__(self, weights_path: str = "models/mobilenet_v2.pth", device: Optional[str] = None, **_):
-        if os.path.exists(weights_path):
+        if self.weights_path is not None:
             model = models.mobilenet_v2(weights=None)
-            _load_weights(model, weights_path)
+            _load_weights(model, self.weights_path)
         else:
-            model = models.mobilenet_v2(weights=models.MobileNet_V2_Weights.DEFAULT)
-        super().__init__(model=model, feature_layer=model.features[-1], dim=1280, device=device)
+            model = models.mobilenet_v2(
+                weights=models.MobileNet_V2_Weights.DEFAULT
+            )
+
+        super().__init__(model=model, device=device)
