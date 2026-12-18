@@ -175,3 +175,64 @@ python main.py --mode predict \
 | **EfficientNet-B0** | **`features.8`** | **320×320** | **1500** | **LogisticRegression** | **PCA(128) + TF-IDF** | **81.78%** |
 
 **Вывод:** наибольшее качество (**81.78%**, macro F1 = **0.8399**, weighted F1 = **0.8300**) достигнуто при использовании `EfficientNet-B0` (слой `features.8`, вход `320×320`), сжатия дескрипторов через `PCA(128)`, словаря из `1500` визуальных слов, взвешивания `TF-IDF` и линейного классификатора `LogisticRegression`.
+
+## Примеры команд для запуска
+
+### 1. Просмотр доступных слоёв нейросети
+```powershell
+python main.py --extractor efficientnet_b0 --list_layers
+python main.py --extractor resnet18 --list_layers
+python main.py --extractor mobilenet_v2 --list_layers
+python main.py --extractor efficientnet_v2_s --list_layers
+```
+
+### 2. Тестирование и инференс лучшей модели (81.78%)
+Тестирование на всём датасете (28 классов, 2322 изображения):
+```powershell
+python main.py --mode test --data_dir "C:\Users\egoro\Downloads\Dataset\Dataset" --model_path saved/effnet_b0_320_logreg_k1500.pkl --cm_path saved/cm_best.png --results_csv saved/res_best.csv
+```
+
+Классификация одного изображения (`data/kreml.jpg`) с визуализацией BoW-гистограммы:
+```powershell
+python main.py --mode predict --model_path saved/effnet_b0_320_logreg_k1500.pkl --image_path data/kreml.jpg --hist_save saved/hist.png --vis_save saved/vis.png --show
+```
+
+### 3. Быстрая демонстрация произвольного слоя по имени (`--layer`)
+Ограничение `--max_per_class 20` позволяет обучить и проверить модель на любом слое за ~15–20 секунд:
+```powershell
+python main.py --mode train --data_dir "C:\Users\egoro\Downloads\Dataset\Dataset" --extractor efficientnet_b0 --layer features.4 --n_clusters 100 --classifier logreg --max_per_class 20 --model_path saved/demo_layer.pkl
+python main.py --mode test --data_dir "C:\Users\egoro\Downloads\Dataset\Dataset" --model_path saved/demo_layer.pkl --max_per_class 20
+python main.py --mode predict --model_path saved/demo_layer.pkl --image_path data/kreml.jpg --vis_save saved/vis_demo.png --show
+```
+
+### 4. Классические дескрипторы OpenCV (SIFT, ORB, AKAZE)
+```powershell
+# SIFT
+python main.py --mode train --data_dir "C:\Users\egoro\Downloads\Dataset\Dataset" --extractor sift --n_clusters 100 --classifier svm --max_per_class 20 --model_path saved/demo_sift.pkl
+python main.py --mode test --data_dir "C:\Users\egoro\Downloads\Dataset\Dataset" --model_path saved/demo_sift.pkl --max_per_class 20
+
+# ORB
+python main.py --mode train --data_dir "C:\Users\egoro\Downloads\Dataset\Dataset" --extractor orb --n_clusters 100 --classifier svm --max_per_class 20 --model_path saved/demo_orb.pkl
+python main.py --mode test --data_dir "C:\Users\egoro\Downloads\Dataset\Dataset" --model_path saved/demo_orb.pkl --max_per_class 20
+
+# AKAZE
+python main.py --mode train --data_dir "C:\Users\egoro\Downloads\Dataset\Dataset" --extractor akaze --n_clusters 100 --classifier svm --max_per_class 20 --model_path saved/demo_akaze.pkl
+python main.py --mode test --data_dir "C:\Users\egoro\Downloads\Dataset\Dataset" --model_path saved/demo_akaze.pkl --max_per_class 20
+```
+
+### 5. Другие нейросети и классификаторы
+```powershell
+# ResNet-18 (слой layer3, Random Forest)
+python main.py --mode train --data_dir "C:\Users\egoro\Downloads\Dataset\Dataset" --extractor resnet18 --layer layer3 --n_clusters 100 --classifier rf --max_per_class 20 --model_path saved/demo_resnet.pkl
+python main.py --mode test --data_dir "C:\Users\egoro\Downloads\Dataset\Dataset" --model_path saved/demo_resnet.pkl --max_per_class 20
+
+# MobileNetV2 (слой features.14, SVM)
+python main.py --mode train --data_dir "C:\Users\egoro\Downloads\Dataset\Dataset" --extractor mobilenet_v2 --layer features.14 --n_clusters 100 --classifier svm --max_per_class 20 --model_path saved/demo_mobilenet.pkl
+python main.py --mode test --data_dir "C:\Users\egoro\Downloads\Dataset\Dataset" --model_path saved/demo_mobilenet.pkl --max_per_class 20
+```
+
+### 6. Справка по всем аргументам CLI
+```powershell
+python main.py --help
+```
+
