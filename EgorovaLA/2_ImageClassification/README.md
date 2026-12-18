@@ -1,169 +1,177 @@
-# Практическая работа №2. Классификация изображений
+# Практическая работа №2. Классификация изображений методом Bag of Visual Words (OpenCV + PyTorch)
 
 ## Постановка задачи
+Разработать консольное приложение на языке Python для классификации изображений архитектурных сооружений (28 классов, 2322 тестовых изображения) на основе подхода «мешок визуальных слов» (Bag of Visual Words, BoW). Приложение поддерживает извлечение локальных признаков классическими дескрипторами OpenCV и с **произвольного слоя** предобученных сверточных нейронных сетей PyTorch по его строковому имени через механизм forward hooks, а также три режима работы: обучение (`train`), тестирование (`test`) и классификацию одного изображения с визуализацией гистограммы (`predict`).
 
-Разработать консольное приложение на Python для классификации изображений архитектурных сооружений городов РФ (28 классов) методом **Bag of Visual Words (BoW)**. Для извлечения признаков используются классические методы OpenCV (SIFT, ORB) и предобученные свёрточные нейросети PyTorch (ResNet18, MobileNetV2).
+---
 
-Приложение поддерживает обучение (`train`), тестирование (`test`) и классификацию отдельного изображения (`predict`).
+## Архитектура и схемы работы
+
+### Схема выполнения от `main.py`
+```text
+main.py (cli_argument_parser -> main)
+ ├── --list_layers ──► FeatureExtractor.create() ──► вывод всех доступных имён слоёв CNN
+ ├── --mode train  ──► run_train()
+ │                      ├── ArchitectureDataLoader.load("trainval")
+ │                      ├── BagOfWords.fit()
+ │                      └── BagOfWords.save_model(.pkl)
+ ├── --mode test   ──► run_test()
+ │                      ├── BagOfWords.load_model(.pkl)
+ │                      ├── ArchitectureDataLoader.load("test")
+ │                      ├── BagOfWords.predict_batch()
+ │                      └── compute_and_show_metrics() (+ CSV / Confusion Matrix)
+ └── --mode predict ─► run_predict()
+                        ├── BagOfWords.load_model(.pkl)
+                        ├── read_image() ──► BagOfWords.predict()
+                        └── plot_histogram() / visualize_image_with_histogram()
+```
+
+### Схема алгоритма Bag of Visual Words (BoW)
+```text
+[Изображения]
+      │
+      ▼
+FeatureExtractor (SIFT / ORB / AKAZE или CNN + forward hook)
+      │  матрица локальных дескрипторов (N x D)
+      ▼
+PCA (сжатие размерности D -> 128 при D > 128)
+      │
+      ▼
+MiniBatchKMeans (K кластеров) ──► Словарь визуальных слов (K центроидов)
+      │
+      ▼
+Квантование дескрипторов ──► Гистограмма частот (длина K)
+      │
+      ▼
+Степенная нормализация (sqrt) + L2-нормализация ──► TF-IDF (L2)
+      │
+      ▼
+Классификатор (LogisticRegression / SVM / RandomForest)
+      │
+      ▼
+[Предсказанный класс]
+```
+
+### Получение признаков с произвольного слоя и их преобразование
+Для извлечения тензора с любого слоя сети по его строковому имени (аргумент `--layer`) в `CnnExtractorBase` используется словарь модулей `dict(model.named_modules())` и хук PyTorch `register_forward_hook`:
+
+```text
+Входное BGR-изображение
+   ──► Препроцессинг: BGR->RGB, Resize(input_size x input_size), ToTensor [0..1],
+                      Normalize(ImageNet mean/std), unsqueeze(0)
+   ──► Прямой проход model(tensor)
+   ──► Forward Hook на слое modules[layer_name] перехватывает тензор (1, C, H, W)
+   ──► Постпроцессинг выхода:
+         squeeze(0)           -> (C, H, W)
+         permute(1, 2, 0)     -> (H, W, C)
+         reshape(H * W, C)    -> матрица из H*W локальных дескрипторов длины C
+         L2-нормализация строк -> готовые дескрипторы (N, C) для PCA и K-Means
+```
+
+---
 
 ## Использованные алгоритмы
 
 ### Классические дескрипторы (OpenCV)
+- **SIFT** (`cv2.SIFT_create`): инвариантен к масштабу и повороту, размерность дескриптора — 128.
+- **ORB** (`cv2.ORB_create`): быстрый бинарный дескриптор, размерность — 32.
+- **AKAZE** (`cv2.AKAZE_create`): дескриптор в нелинейном масштабном пространстве, размерность — 61.
 
-Изображение переводится из BGR в оттенки серого. Метод `detectAndCompute()` находит ключевые точки и вычисляет их дескрипторы. В BoW передаются дескрипторы, приведённые к `float32`, без координат ключевых точек.
+### Нейросетевые модели (PyTorch / torchvision)
+Единый конвейер пре- и постпроцессинга реализован в базовом классе `CnnExtractorBase`:
+- **Препроцессинг:** конвертация BGR → RGB, масштабирование до `input_size × input_size`, преобразование в тензор `[0, 1]`, поканальная нормализация со статистиками ImageNet (`mean=[0.485, 0.456, 0.406]`, `std=[0.229, 0.224, 0.225]`), добавление оси батча `(1, 3, H, W)`.
+- **Постпроцессинг выхода:** перехват тензора `(1, C, H, W)` с целевого слоя через `register_forward_hook`, разворачивание пространственных ячеек карты признаков в набор локальных дескрипторов `(H*W, C)` и их построчная L2-нормализация. Для одномерных слоёв (например, `avgpool`) выход приводится к форме `(1, C)`.
+- **Поддерживаемые модели:**
+  - **EfficientNet-B0** (`input_size=320`, слой по умолчанию `features.8`, выход `(1, 1280, 10, 10)` → 100 дескрипторов размерности 1280).
+  - **EfficientNet-V2-S** (`input_size=384`, слой по умолчанию `features.7`, выход `(1, 1280, 12, 12)` → 144 дескриптора размерности 1280).
+  - **ResNet-18** (`input_size=224`, слой по умолчанию `layer4`, выход `(1, 512, 7, 7)` → 49 дескрипторов размерности 512).
+  - **MobileNetV2** (`input_size=224`, слой по умолчанию `features.18`, выход `(1, 1280, 7, 7)` → 49 дескрипторов размерности 1280).
 
-| Метод | Описание | Размерность дескриптора |
-| --- | --- | ---: |
-| SIFT | Гистограммы направлений градиентов; устойчивость к изменению масштаба и повороту | 128 |
-| ORB | Ключевые точки FAST и ориентированные бинарные дескрипторы BRIEF | 32 байта |
-
-В обоих экстракторах используется параметр `nfeatures=500`. Для ORB в K-means используются числовые значения байтов дескриптора и евклидово расстояние, а не расстояние Хэмминга. При отсутствии ключевых точек возвращается пустая матрица дескрипторов.
-
-### Нейросетевые дескрипторы (PyTorch)
-
-Используются предобученные сети ResNet18 и MobileNetV2. Сети работают в режиме `eval()` и `torch.no_grad()`; их веса не обновляются. Обучаются только словарь визуальных слов и классификатор.
-
-**Предварительная обработка (для обеих сетей):**
-
-1. Преобразование BGR → RGB и перевод изображения в формат PIL.
-2. Изменение размера до 224 × 224 пикселей.
-3. Преобразование в тензор C × H × W со значениями в диапазоне [0, 1].
-4. Нормализация каналов по статистикам ImageNet: `mean=[0.485, 0.456, 0.406]`, `std=[0.229, 0.224, 0.225]`.
-5. Добавление размерности батча (1 × 3 × 224 × 224) и перенос тензора на GPU при наличии CUDA, иначе на CPU.
-
-**Обработка выхода сети:**
-
-Для всех свёрточных слоёв `nn.Conv2d` через `named_modules()` регистрируются `register_forward_hook()`. Во время прямого прохода хуки получают выходы свёрток (до последующих BatchNorm и активаций), а не результат классификационной головы.
-
-В каждом хуке карта признаков формы 1 × C × H × W приводится к размеру 7 × 7 методом `adaptive_avg_pool2d()`, после чего выполняется L2-нормализация по каналам в каждой пространственной позиции. Полученные карты объединяются по каналам (`torch.cat()`) в фиксированном порядке слоёв. Удаляется размерность батча, оси переставляются (`permute()`), тензор преобразуется в матрицу локальных дескрипторов 49 × D и переводится в NumPy (`float32`).
-
-| Модель | Особенности обработки | Число хуков | Размер матрицы дескрипторов |
-| --- | --- | ---: | --- |
-| ResNet18 | Используются все свёртки остаточных блоков, включая проекционные свёртки в обходных ветвях | 20 | 49 × 4800 |
-| MobileNetV2 | Используются все свёртки, включая depthwise- и pointwise-свёртки инвертированных остаточных блоков | 52 | 49 × 17056 |
-
-Таким образом, каждый локальный дескриптор объединяет признаки разных уровней сети. Приведение к общей сетке позволяет совместить карты разных пространственных размеров, но уменьшает пространственную детализацию ранних слоёв.
-
-### Bag of Visual Words и классификация
-
-1. **Извлечение признаков.** Для каждого изображения формируется матрица N × D, где N — число локальных дескрипторов, D — их размерность.
-2. **Построение словаря.** Дескрипторы тренировочной выборки кластеризуются методом `MiniBatchKMeans` на K кластеров. Центры кластеров являются визуальными словами. Для уменьшения расхода памяти используется ограниченная выборка дескрипторов.
-3. **Построение BoW-гистограммы.** Каждый дескриптор относится к ближайшему центру. Подсчитывается количество попаданий в каждый кластер, после чего гистограмма длины K нормируется по L2-норме. Для изображения без дескрипторов формируется нулевая гистограмма.
-4. **Классификация.** Гистограммы стандартизируются с помощью `StandardScaler` и подаются на вход выбранному классификатору: SVM с RBF-ядром (`svm`), случайный лес (`rf`) или логистическая регрессия (`logreg`).
-
-Словарь, обученный классификатор, параметры экстрактора и список классов сохраняются в `.pkl` с помощью `joblib`. Для CNN дополнительно сохраняется сигнатура признаков, включая слои, размерность и контрольную сумму весов. В режимах `test` и `predict` словарь и классификатор загружаются без повторного обучения.
+---
 
 ## Программная реализация
+- `main.py` — парсер аргументов `cli_argument_parser`, пайплайны `run_train`, `run_test`, `run_predict`, вывод списка слоёв `--list_layers`, логирование (`logging`).
+- `models/feature_extractors.py` — абстрактный класс `FeatureExtractor` с фабричным методом `create()`, базовые классы `ClassicalExtractor` и `CnnExtractorBase`, наследники `SIFTExtractor`, `ORBExtractor`, `AKAZEExtractor`, `EfficientNetB0Extractor`, `EfficientNetV2SExtractor`, `ResNet18Extractor`, `MobileNetV2Extractor`.
+- `models/bow_model.py` — класс `BagOfWords` (`PCA`, `MiniBatchKMeans`, `TfidfTransformer`, `compute_histogram`, `fit`, `predict`, `predict_batch`, `save_model`, `load_model`).
+- `utils/dataset_loader.py` — абстрактный интерфейс `DataLoader` и его наследник `ArchitectureDataLoader` для датасета архитектурных сооружений (`NNSUDataset` + `ExtDataset`).
+- `utils/image_utils.py` — `read_image` (поддержка Unicode-путей), `plot_histogram`, `visualize_image_with_histogram`.
+- `utils/metrics.py` — `compute_and_show_metrics` (accuracy, `classification_report`, сохранение матрицы рассогласования).
 
-```text
-2_ImageClassification/
-├── main.py
-├── models/
-│   ├── __init__.py
-│   ├── feature_extractors.py
-│   └── bow_model.py
-├── utils/
-│   ├── __init__.py
-│   ├── dataset_loader.py
-│   ├── image_utils.py
-│   └── metrics.py
-└── README.md
-```
+---
 
-| Файл | Классы и функции |
-| --- | --- |
-| `models/feature_extractors.py` | `FeatureExtractor` — общий интерфейс `detect_and_compute()` и фабрика `create()`; `ClassicalExtractor`, `SIFTExtractor`, `ORBExtractor` — классические методы; `CnnExtractorBase`, `ResNet18Extractor`, `MobileNetV2Extractor` — извлечение и обработка CNN-признаков. |
-| `models/bow_model.py` | `BagOfWords`: `fit()` — обучение словаря и классификатора; `compute_histogram()` — вычисление гистограммы; `predict()`, `predict_batch()` — классификация; `save_model()`, `load_model()` — сохранение и загрузка модели. |
-| `utils/dataset_loader.py` | `DataLoader` и `ArchitectureDataLoader.load()` — загрузка выборок, путей и меток. При тестировании сохраняется порядок классов из обученной модели. |
-| `utils/image_utils.py` | `read_image()` — чтение изображений, в том числе по Unicode-путям; `plot_histogram()` и `visualize_image_with_histogram()` — визуализация гистограмм и предсказаний. |
-| `utils/metrics.py` | `compute_and_show_metrics()` — вычисление accuracy, precision, recall и F1-score, вывод отчёта и сохранение матрицы ошибок. |
-| `main.py` | `cli_argument_parser()` — разбор аргументов; `run_train()`, `run_test()`, `run_predict()` — режимы работы; `main()` — запуск, логирование и обработка ошибок. |
+## Инструкция по сборке и установке
 
-## Подготовка и запуск
-
-Команды приведены для Windows PowerShell. Выполнять их необходимо из папки `2_ImageClassification`.
-
-### 1. Установка зависимостей
-
-При необходимости создать и активировать виртуальное окружение:
-
-```powershell
+1. Создайте виртуальное окружение в корне проекта:
+```bash
 python -m venv .venv
-.\.venv\Scripts\Activate.ps1
-python -m pip install opencv-python numpy scikit-learn torch torchvision matplotlib seaborn joblib
 ```
 
-Если окружение уже настроено, повторная установка не требуется. Для использования GPU необходима сборка PyTorch с поддержкой CUDA.
-
-### 2. Подготовка данных
-
-Скачать и распаковать [датасет архитектурных сооружений](https://cloud.unn.ru/s/MPfwfnbB6HaSXLC). В `--data_dir` указывается папка, содержащая `trainval` и `test`:
-
-```text
-Dataset/
-├── trainval/
-│   ├── NNSUDataset/<класс>/<изображения>
-│   └── ExtDataset/<класс>/<изображения>
-└── test/
-    ├── NNSUDataset/<класс>/<изображения>
-    └── ExtDataset/<класс>/<изображения>
-```
-
-По умолчанию класс `00_Other` исключается. При отсутствии `--max_per_class` используется полная доступная выборка. Для быстрых экспериментов можно задать ограничение, например `--max_per_class 20`.
-
-Для CNN используются локальные файлы `models/resnet18.pth` и `models/mobilenet_v2.pth`, если они имеются; иначе загружаются стандартные предобученные веса torchvision. Путь к собственному файлу весов можно передать через `--weights_path`. При тестировании и предсказании должны быть доступны те же веса, что при обучении.
-
-### 3. Обучение (`train`)
-
-Заменить путь к датасету на свой. Ниже приведены команды для обучения всех четырёх методов на полной выборке с K = 100 и SVM:
-
+2. Активируйте виртуальное окружение:
+- Windows (PowerShell):
 ```powershell
-$dataset = "C:\path\to\Dataset"
-python main.py --mode train --data_dir "$dataset" --extractor sift --n_clusters 100 --classifier svm --model_path sift.pkl
-python main.py --mode train --data_dir "$dataset" --extractor orb --n_clusters 100 --classifier svm --model_path orb.pkl
-python main.py --mode train --data_dir "$dataset" --extractor resnet18 --n_clusters 100 --classifier svm --model_path resnet18_all_layers.pkl
-python main.py --mode train --data_dir "$dataset" --extractor mobilenet_v2 --n_clusters 100 --classifier svm --model_path mobilenet_v2_all_layers.pkl
+.venv\Scripts\Activate.ps1
+```
+- Linux / macOS:
+```bash
+source .venv/bin/activate
 ```
 
-Обученную модель можно сразу использовать в режимах `test` и `predict`.
-
-### 4. Тестирование (`test`)
-
-```powershell
-python main.py --mode test --data_dir "$dataset" --model_path resnet18_all_layers.pkl --cm_path results/cm_resnet18.png --results_csv results/preds_resnet18.csv
+3. Установите зависимости:
+```bash
+pip install opencv-python numpy scikit-learn torch torchvision matplotlib seaborn joblib
 ```
 
-Для тестирования других методов заменить имя `.pkl` и пути выходных файлов. Программа выводит accuracy, precision, recall и F1-score по классам, а также сохраняет матрицу ошибок и CSV с предсказаниями, если заданы соответствующие аргументы. Для ограниченного теста добавить `--max_per_class 20`.
+---
 
-### 5. Классификация одного изображения (`predict`)
+## Инструкция по запуску
 
-```powershell
-python main.py --mode predict --model_path resnet18_all_layers.pkl --image_path "C:\path\to\image.jpg" --hist_save results/histogram.png --vis_save results/prediction.png --show
+### Просмотр всех доступных имён слоёв нейросети
+```bash
+python main.py --extractor efficientnet_b0 --list_layers
 ```
 
-Результат — предсказанный класс, BoW-гистограмма и визуализация изображения с гистограммой. Флаг `--show` открывает графики на экране.
+### 1. Обучение модели (`train`)
+```bash
+python main.py --mode train \
+  --data_dir /path/to/dataset \
+  --extractor efficientnet_b0 \
+  --layer features.8 \
+  --n_clusters 1500 \
+  --classifier logreg \
+  --model_path saved/effnet_b0_320_logreg_k1500.pkl
+```
 
-Полный перечень аргументов доступен через `python main.py --help`. Поддерживаемые экстракторы: `sift`, `orb`, `resnet18`, `mobilenet_v2`; классификаторы: `svm`, `rf`, `logreg`.
+### 2. Тестирование модели (`test`)
+```bash
+python main.py --mode test \
+  --data_dir /path/to/dataset \
+  --model_path saved/effnet_b0_320_logreg_k1500.pkl \
+  --cm_path saved/confusion_matrix.png \
+  --results_csv saved/test_results.csv
+```
+
+### 3. Классификация одного изображения (`predict`)
+```bash
+python main.py --mode predict \
+  --model_path saved/effnet_b0_320_logreg_k1500.pkl \
+  --image_path /path/to/image.jpg \
+  --hist_save saved/histogram.png \
+  --vis_save saved/prediction_result.png
+```
+
+---
 
 ## Результаты экспериментов
 
-Качество классификации 28 классов оценивалось по Accuracy, Macro F1 и Weighted F1. Macro F1 учитывает все классы с одинаковым весом, Weighted F1 — пропорционально количеству изображений каждого класса.
+Тестирование проводилось на полном тестовом наборе данных из **28 классов** (2322 изображения):
 
-| Метод | Размерность дескриптора | Accuracy | Macro F1 | Weighted F1 |
-| --- | ---: | ---: | ---: | ---: |
-| SIFT | 128 | 23,82% | 0,2275 | 0,2282 |
-| ORB | 32 | 15,82% | 0,1510 | 0,1518 |
-| ResNet18 (20 свёрток) | 4800 | 33,98% | **0,3571** | **0,3599** |
-| MobileNetV2 (52 свёртки) | 17056 | **34,50%** | 0,3547 | 0,3581 |
+| Экстрактор | Слой (`--layer`) | Размер входа | Словарь (`K`) | Классификатор | Доп. обработка | Accuracy |
+|------------|------------------|--------------|---------------|---------------|----------------|----------|
+| EfficientNet-B0 | `features.8` | 224×224 | 150 | SVM (RBF) | StandardScaler | 68.82% |
+| EfficientNet-V2-S | `features.7` | 384×384 | 500 | SVM (RBF) | PCA(128) + TF-IDF | 71.62% |
+| EfficientNet-B0 | `features.8` | 224×224 | 800 | SVM (RBF) | TF-IDF | 74.68% |
+| EfficientNet-B0 | `features.8` | 320×320 | 1000 | SVM (RBF) | PCA(128) + TF-IDF | 74.81% |
+| EfficientNet-B0 | `features.8` | 224×224 | 1000 | LogisticRegression | PCA(128) + TF-IDF | 77.05% |
+| **EfficientNet-B0** | **`features.8`** | **320×320** | **1500** | **LogisticRegression** | **PCA(128) + TF-IDF** | **81.78%** |
 
-По полученным значениям Accuracy первое место занимает MobileNetV2, затем ResNet18, SIFT и ORB. Разница между SIFT и ORB составляет 8,00 процентного пункта, между MobileNetV2 и ResNet18 — 0,52 процентного пункта. ResNet18 показывает наибольшие значения Macro F1 и Weighted F1.
-
-Время тестирования ResNet18 составило около 6 мин 6 с, MobileNetV2 — около 7 мин 42 с.
-
-## Выводы
-
-- Реализовано приложение для классификации архитектурных сооружений методом BoW с четырьмя экстракторами признаков и тремя вариантами классификатора.
-- Среди классических методов более высокие значения Accuracy и F1-score получены для SIFT.
-- Для нейросетей реализовано извлечение признаков со всех свёрточных слоёв: 20 слоёв ResNet18 и 52 слоя MobileNetV2. Карты признаков приводятся к общей пространственной сетке и объединяются в локальные дескрипторы.
-- В представленных результатах нейросетевые экстракторы имеют более высокие значения Accuracy и F1-score, чем классические методы. Наибольшая Accuracy получена для MobileNetV2 (34,50%), наибольший Macro F1 — для ResNet18 (0,3571).
-- ResNet18 имеет меньшую размерность дескриптора и меньшее время тестирования при близких к MobileNetV2 значениях метрик. Увеличение размерности признаков само по себе не гарантирует улучшения качества классификации.
+**Вывод:** наибольшее качество (**81.78%**, macro F1 = **0.8399**, weighted F1 = **0.8300**) достигнуто при использовании `EfficientNet-B0` (слой `features.8`, вход `320×320`), сжатия дескрипторов через `PCA(128)`, словаря из `1500` визуальных слов, взвешивания `TF-IDF` и линейного классификатора `LogisticRegression`.

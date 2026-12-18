@@ -1,4 +1,3 @@
-@"
 __pycache__/
 *.pyc
 saved/
@@ -6,4 +5,3 @@ saved/
 *.pth
 .venv/
 venv/
-"@ | Out-File -Encoding utf8 .gitignore

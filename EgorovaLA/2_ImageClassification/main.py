@@ -5,6 +5,7 @@ import os
 import sys
 
 from models.bow_model import BagOfWords
+from models.feature_extractors import CnnExtractorBase, FeatureExtractor
 from utils.dataset_loader import ArchitectureDataLoader
 from utils.image_utils import (
     plot_histogram,
@@ -29,29 +30,36 @@ def cli_argument_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--mode",
         type=str,
-        required=True,
         choices=["train", "test", "predict"],
         help="Режим запуска приложения",
     )
     parser.add_argument(
         "--model_path",
         type=str,
-        required=True,
         help="Путь для сохранения (train) или загрузки (test/predict) модели (.pkl)",
     )
+    parser.add_argument(
+        "--list_layers",
+        action="store_true",
+        help="Вывести все доступные имена слоёв выбранной CNN-модели и выйти",
+    )
 
-    # Параметры данных (train / test)
     parser.add_argument("--data_dir", type=str, help="Корневая директория датасета (содержит trainval и test)")
-    parser.add_argument("--max_per_class", type=int, default=None, help="Ограничение числа фото на класс (для быстрых тестов)")
+    parser.add_argument("--max_per_class", type=int, default=None, help="Ограничение числа фото на класс")
     parser.add_argument("--include_other", action="store_true", help="Включить папку 00_Other в выборку")
 
-    # Параметры обучения (train)
     parser.add_argument(
         "--extractor",
         type=str,
-        default="sift",
-        choices=["sift", "orb", "resnet18", "mobilenet_v2"],
+        default="efficientnet_b0",
+        choices=["sift", "orb", "akaze", "resnet18", "mobilenet_v2", "efficientnet_b0", "efficientnet_v2_s"],
         help="Метод извлечения признаков",
+    )
+    parser.add_argument(
+        "--layer",
+        type=str,
+        default=None,
+        help="Имя слоя CNN для извлечения признаков (например: features.6, features.8, layer3, layer4)",
     )
     parser.add_argument("--n_clusters", type=int, default=100, help="Размер словаря визуальных слов (K)")
     parser.add_argument(
@@ -63,11 +71,9 @@ def cli_argument_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--weights_path", type=str, default=None, help="Путь к локальным весам CNN (.pth)")
 
-    # Параметры тестирования (test)
     parser.add_argument("--results_csv", type=str, default=None, help="Путь для сохранения таблицы предсказаний (.csv)")
     parser.add_argument("--cm_path", type=str, default=None, help="Путь для сохранения матрицы рассогласования (.png)")
 
-    # Параметры инференса одного изображения (predict)
     parser.add_argument("--image_path", type=str, help="Путь к изображению для классификации")
     parser.add_argument("--hist_save", type=str, default=None, help="Путь для сохранения графика BoW-гистограммы")
     parser.add_argument("--vis_save", type=str, default="prediction_result.png", help="Путь для сохранения изображения с гистограммой")
@@ -92,6 +98,7 @@ def run_train(args: argparse.Namespace) -> None:
         n_clusters=args.n_clusters,
         classifier_name=args.classifier,
         weights_path=args.weights_path,
+        layer_name=args.layer,
     )
     model.fit(train_paths, train_labels, class_names)
     model.save_model(args.model_path)
@@ -159,6 +166,21 @@ def main() -> None:
     args = parser.parse_args()
 
     try:
+        if args.list_layers:
+            kwargs = {"weights_path": args.weights_path} if args.weights_path else {}
+            extractor = FeatureExtractor.create(args.extractor, **kwargs)
+            if not isinstance(extractor, CnnExtractorBase):
+                logger.info("Метод '%s' не является нейросетью и не имеет слоёв.", args.extractor)
+                return
+            layers = extractor.get_available_layers()
+            print(f"Доступные слои для {args.extractor} ({len(layers)}):")
+            for name in layers:
+                print(f"  {name}")
+            return
+
+        if not args.mode or not args.model_path:
+            raise ValueError("Необходимо указать --mode и --model_path")
+
         if args.mode == "train":
             run_train(args)
         elif args.mode == "test":
